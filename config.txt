@@ -1,11 +1,11 @@
-num-cpu 1
-scheduler "fcfs"
+num-cpu 4
+scheduler "rr"
 quantum-cycles 10
 batch-process-freq 10
 min-ins 30
 max-ins 45
-delay-per-exec 1
-max-overall-mem 16384
+delays-per-exec 1
+max-overall-mem 1024
 mem-per-frame 64
 min-mem-per-proc 64
-max-mem-per-proc 16384
+max-mem-per-proc 512

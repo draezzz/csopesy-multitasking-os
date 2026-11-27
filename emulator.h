@@ -28,10 +28,16 @@ struct Instruction {
 // schedule params loaded from config.txt
 struct Config {
     int numCpu = 4;
+    std::string scheduler = "fcfs";
+    int quantumCycles = 10;
     int batchFreq = 20;
     int minIns = 100;
     int maxIns = 200;
     int delayPerExec = 0;
+    uint32_t maxOverallMem = 16384;
+    uint32_t memPerFrame = 64;
+    uint32_t minMemPerProc = 64;
+    uint32_t maxMemPerProc = 16384;
 };
 
 // process control block

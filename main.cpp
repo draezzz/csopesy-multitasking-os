@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "emulator.h"
+#include "memory.h"
 
 using namespace std;
 
@@ -37,6 +38,10 @@ vector<ProcPtr> sleepers;           // processes currently blocked on sleep
 atomic<bool> stopAll{false};        // signals all threads to terminate
 atomic<bool> generating{false};     // true while scheduler-start is active
 int nextId = 1;
+
+// new MO2 additions
+uint64_t activeTicks = 0;             // number of ticks wherein CPU cores are actually executing instructions
+uint64_t idleTicks = 0;               // number of ticks wherein CPU cores remained idle
 
 // returns current local time (MM/DD/YYYY HH:MM:SSAM/PM)
 string now() {
