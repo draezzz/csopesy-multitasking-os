@@ -7,7 +7,7 @@
 #include <cstdint>
 
 // process instructions
-enum class OpCode { PRINT, DECLARE, ADD, SUBTRACT, SLEEP, FOR_LOOP };
+enum class OpCode { PRINT, DECLARE, ADD, SUBTRACT, SLEEP, FOR_LOOP, READ, WRITE };
 
 // a single process instruction
 struct Instruction {
@@ -18,9 +18,11 @@ struct Instruction {
     uint16_t val1 = 0;              // declare value / sleep ticks
     uint16_t val2 = 0;              // left operand literal for add/subtract
     uint16_t val3 = 0;              // right operand literal for add/subtract
+    uint32_t addr = 0;              // virtual memory address for READ / WRITE
     bool isVal2 = false;            // if true, use val2 literal, else use var2 variable
     bool isVal3 = false;            // if true, use val3 literal, else use var3 variable
-    int repeats = 1;                // Ffor loop iteration count 
+    bool hasCustomMsg = false;      // true if PRINT uses custom message from screen -c
+    int repeats = 1;                // for loop iteration count
     std::vector<Instruction> body;  // for loop body, nestable (max depth = 3)
     std::string msg;                // print message text
 };
@@ -46,21 +48,29 @@ struct Process {
     int id = 0;
     int total = 0;
     int done = 0;
-    int core = -1;              // current core running the process
+    int core = -1;                  // current core running the process
     int sleepTicks = 0;
     bool finished = false;
     std::string startTime;
     std::string endTime;
+    uint32_t memSize = 64;          // allocated virtual memory size in bytes
+    bool memViolation = false;      // true if shut down by invalid READ/WRITE
+    std::string violationTime;      // HH:MM:SS when violation occurred
+    std::string violationAddr;      // hex address that triggered violation
     std::vector<std::string> logs;                  // print output
     std::map<std::string, uint16_t> variables;      // process memory
+    std::map<uint32_t, uint16_t> rawMem;            // temporary process memory (wired to memory.cpp in Step 4)
     std::vector<Instruction> instructions;          // instruction stream to execute
 };
 
 extern Config cfg;
 extern std::mutex mtx;
+extern uint64_t activeTicks;
+extern uint64_t idleTicks;
 
 // main.cpp
 std::string now();
+std::string nowTimeOnly();
 int randomInt(int lo, int hi);
 std::string buildReport();
 
@@ -69,6 +79,7 @@ void loadConfig();
 
 // instructions.cpp
 void generateInstructions(Process& p);
+bool parseInstructions(const std::string& raw, std::vector<Instruction>& outInstructions);
 void execInstruction(Process& p, int core);
 
 // report.cpp
