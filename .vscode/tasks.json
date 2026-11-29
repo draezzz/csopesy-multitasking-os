@@ -8,6 +8,7 @@
             "args": [
                 "-g",
                 "-std=c++17",
+                "-static",
                 "${workspaceFolder}/*.cpp",
                 "-o",
                 "${workspaceFolder}/emulator"

@@ -163,11 +163,12 @@ void workerLoop(int core) {
             this_thread::sleep_for(chrono::milliseconds(TICK_MS));
             lock_guard<mutex> lk(mtx);
             activeTicks++;
-
-            execInstruction(*p, core);
             cyclesUsed++;
 
-            if (p->done >= p->total) break; // stop burst if process finished, went to sleep, or hit RR quantum limit
+            // page fault -> pages are loaded this tick, the instruction restarts next tick
+            if (prepareInstruction(*p)) execInstruction(*p, core);
+
+            if (p->finished || p->done >= p->total) break; // stop burst if process finished/violated, went to sleep, or hit RR quantum limit
             if (p->sleepTicks > 0) break; // sleep -> relinquish cpu
             if (cfg.scheduler == "rr" && cyclesUsed >= cfg.quantumCycles) break;
         }
@@ -178,9 +179,10 @@ void workerLoop(int core) {
 
         if (stopAll) return;
 
-        if (p->done >= p->total) {
+        if (p->finished || p->done >= p->total) {
             p->finished = true;
-            p->endTime = now();
+            if (p->endTime.empty()) p->endTime = now();
+            memReleaseProcess(*p);   // free its frames and backing store pages
         } else if (p->sleepTicks > 0) {
             sleepers.push_back(p);
         } else {
@@ -260,23 +262,6 @@ string buildReport() {
     return out.str();
 }
 
-// helper function
-MemStats getCurrentMemStatsLocked() {
-    MemStats stats;
-    stats.totalBytes = cfg.maxOverallMem;
-    stats.frameSize = cfg.memPerFrame;
-    stats.totalFrames = (cfg.memPerFrame > 0) ? static_cast<int>(cfg.maxOverallMem / cfg.memPerFrame) : 0;
-
-    uint64_t used = 0;
-    for (const auto& p : allProcs) {
-        if (!p->finished) used += p->memSize;
-    }
-    stats.usedBytes = min<uint64_t>(used, stats.totalBytes);
-    stats.freeBytes = stats.totalBytes - stats.usedBytes;
-    stats.usedFrames = (cfg.memPerFrame > 0) ? static_cast<int>(stats.usedBytes / cfg.memPerFrame) : 0;
-    return stats;
-}
-
 // new process smi
 void printSystemProcessSmi() {
     lock_guard<mutex> lk(mtx);
@@ -284,7 +269,7 @@ void printSystemProcessSmi() {
     for (bool b : coreBusy) busy += b;
     int cpuUtil = cfg.numCpu ? (busy * 100 / cfg.numCpu) : 0;
 
-    MemStats ms = getCurrentMemStatsLocked();
+    MemStats ms = memGetStats();
     int memUtil = ms.totalBytes ? static_cast<int>((ms.usedBytes * 100) / ms.totalBytes) : 0;
 
     cout << "--------------------------------------------\n";
@@ -297,8 +282,9 @@ void printSystemProcessSmi() {
     cout << "Running processes and memory usage:\n";
     cout << "--------------------------------------------\n";
     for (const auto& p : allProcs) {
-        if (!p->finished) {
-            cout << left << setw(12) << p->name << " " << p->memSize << "B\n";
+        int pages = memResidentPages(*p);
+        if (!p->finished && pages > 0) {
+            cout << left << setw(12) << p->name << " " << (static_cast<uint64_t>(pages) * ms.frameSize) << "B\n";
         }
     }
     cout << "--------------------------------------------\n";
@@ -307,8 +293,9 @@ void printSystemProcessSmi() {
 // vmstat feature, detailed memory, CPU tick, and paging counters
 void printVmstat() {
     lock_guard<mutex> lk(mtx);
-    MemStats ms = getCurrentMemStatsLocked();
+    MemStats ms = memGetStats();
     uint64_t totalTicks = activeTicks + idleTicks;
+    cout << right;   // process-smi / screen -ls leave cout left-aligned
 
     cout << setw(12) << ms.totalBytes << " B total memory\n";
     cout << setw(12) << ms.usedBytes  << " B used memory\n";
@@ -318,6 +305,16 @@ void printVmstat() {
     cout << setw(12) << totalTicks    << " total cpu ticks\n";
     cout << setw(12) << ms.pagedIn    << " pages paged in\n";
     cout << setw(12) << ms.pagedOut   << " pages paged out\n";
+
+    int running = 0, finished = 0;
+    for (const auto& p : allProcs) (p->finished ? finished : running)++;
+    cout << "\n";
+    cout << setw(12) << ms.frameSize   << " B per frame/page\n";
+    cout << setw(12) << ms.totalFrames << " total frames\n";
+    cout << setw(12) << ms.usedFrames  << " used frames\n";
+    cout << setw(12) << (ms.totalFrames - ms.usedFrames) << " free frames\n";
+    cout << setw(12) << running        << " active processes\n";
+    cout << setw(12) << finished       << " inactive (finished) processes\n";
 }
 
 // prints process name, id, print logs, finished or current instruction line, and total lines of code
@@ -358,6 +355,7 @@ void enterScreen(const ProcPtr& p) {
 // loads config.txt and starts generator and sleeper threads
 void initialize() {
     loadConfig();
+    memInit();
     coreBusy.assign(cfg.numCpu, false);
     for (int i = 0; i < cfg.numCpu; i++) workers.emplace_back(workerLoop, i);
     generator = thread(generatorLoop);
@@ -389,35 +387,55 @@ void printBanner() {
 }
 
 // screen -c <process_name> <process_memory_size> "<instructions>"
+// (the memory size may be omitted, then max-mem-per-proc is used)
 void handleScreenCreateCustom(const string& rawLine) {
     istringstream iss(rawLine);
-    string cmd, flag, name, memStr;
-    if (!(iss >> cmd >> flag >> name >> memStr)) {
+    string cmd, flag, name;
+    if (!(iss >> cmd >> flag >> name)) {
         cout << "invalid command\n";
-        return;
-    }
-
-    uint32_t memSize = 0;
-    if (!parseValidMemSize(memStr, memSize)) {
-        cout << "invalid memory allocation\n";
         return;
     }
 
     string rest;
     getline(iss, rest);
     size_t firstNonSpace = rest.find_first_not_of(" \t\r\n");
-    size_t lastNonSpace = rest.find_last_not_of(" \t\r\n");
     if (firstNonSpace == string::npos) {
         cout << "invalid command\n";
         return;
     }
-    string quoted = rest.substr(firstNonSpace, lastNonSpace - firstNonSpace + 1);
+    rest = rest.substr(firstNonSpace);
+
+    uint32_t memSize = 0;
+    if (rest[0] == '"') {
+        if (!parseValidMemSize(to_string(cfg.maxMemPerProc), memSize)) memSize = 64;
+    } else {
+        size_t sp = rest.find_first_of(" \t");
+        if (!parseValidMemSize(rest.substr(0, sp), memSize)) {
+            cout << "invalid memory allocation\n";
+            return;
+        }
+        rest = (sp == string::npos) ? "" : rest.substr(sp);
+    }
+
+    size_t first = rest.find_first_not_of(" \t\r\n");
+    size_t last = rest.find_last_not_of(" \t\r\n");
+    if (first == string::npos) {
+        cout << "invalid command\n";
+        return;
+    }
+    string quoted = rest.substr(first, last - first + 1);
     if (quoted.size() < 2 || quoted.front() != '"' || quoted.back() != '"') {
         cout << "invalid command\n";
         return;
     }
 
-    string rawInsts = quoted.substr(1, quoted.size() - 2);
+    // strip the outer quotes and turn \" into "
+    string inner = quoted.substr(1, quoted.size() - 2);
+    string rawInsts;
+    for (size_t i = 0; i < inner.size(); ++i) {
+        if (inner[i] == '\\' && i + 1 < inner.size() && inner[i + 1] == '"') continue;
+        rawInsts += inner[i];
+    }
     vector<Instruction> parsedInsts;
     if (!parseInstructions(rawInsts, parsedInsts)) {
         cout << "invalid command\n";

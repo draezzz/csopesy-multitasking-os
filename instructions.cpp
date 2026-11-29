@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include "emulator.h"
+#include "memory.h"
 #include <cctype>
 #include <iomanip>
 
@@ -30,19 +31,26 @@ static std::string trim(const std::string& s) {
     return s.substr(start, end - start);
 }
 
-// reads a variable without inserting a new entry into the symbol table
-static uint16_t getVar(const Process& p, const std::string& var) {
-    auto it = p.variables.find(var);
-    return (it != p.variables.end()) ? it->second : 0;
+// size of the symbol table segment; it occupies virtual addresses [0, 64) of every process
+static const uint32_t SYMBOL_TABLE_BYTES = 64;
+
+// reads a variable from the symbol table segment (in paged memory). Undeclared variables read as 0.
+static uint16_t getVar(Process& p, const std::string& var) {
+    auto it = p.symbolTable.find(var);
+    if (it == p.symbolTable.end()) return 0;
+    return memRead16(p, it->second);
 }
 
 // writes a variable while keeping the 32-variable symbol table cap
+// (declarations past the cap are ignored)
 static void setVar(Process& p, const std::string& var, uint16_t val) {
-    auto it = p.variables.find(var);
-    if (it != p.variables.end()) {
-        it->second = val;
-    } else if (p.variables.size() < MAX_SYMBOL_VARS) {
-        p.variables[var] = val;
+    auto it = p.symbolTable.find(var);
+    if (it != p.symbolTable.end()) {
+        memWrite16(p, it->second, val);
+    } else if (p.symbolTable.size() < MAX_SYMBOL_VARS) {
+        uint32_t addr = static_cast<uint32_t>(p.symbolTable.size()) * sizeof(uint16_t);
+        p.symbolTable[var] = addr;
+        memWrite16(p, addr, val);
     }
 }
 
@@ -96,11 +104,14 @@ static void setOperand(std::string& var, uint16_t& val, bool& isVal) {
     }
 }
 
-// generates a valid 2-byte aligned virtual address within [0, memSize - 2]
+// generates a valid 2-byte aligned virtual address.
+// Uses the area after the 64-byte symbol table when the process has one, so random
+// WRITEs do not overwrite the process's own variables.
 static uint32_t randomAlignedAddr(uint32_t memSize) {
     if (memSize < 2) return 0;
-    uint32_t slots = memSize / 2;
-    return static_cast<uint32_t>(randomInt(0, static_cast<int>(slots - 1))) * 2;
+    uint32_t base = (memSize > SYMBOL_TABLE_BYTES) ? SYMBOL_TABLE_BYTES : 0;
+    uint32_t slots = (memSize - base) / 2;
+    return base + static_cast<uint32_t>(randomInt(0, static_cast<int>(slots - 1))) * 2;
 }
 
 // creates one random instruction (except for loop)
@@ -195,8 +206,7 @@ static void flatten(const Instruction& inst, std::vector<Instruction>& out) {
 // Set p.total to the number of instructions.
 void generateInstructions(Process& p) {
     p.instructions.clear();
-    p.variables.clear();
-    p.rawMem.clear();
+    p.symbolTable.clear();
     p.sleepTicks = 0;
 
     int count = randomInt(cfg.minIns, cfg.maxIns);
@@ -406,14 +416,75 @@ bool parseInstructions(const std::string& raw, std::vector<Instruction>& outInst
 }
 
 // reads an add/subtract operand
-static uint16_t getOperand(const Process& p, bool isVal, const std::string& var, uint16_t val) {
+static uint16_t getOperand(Process& p, bool isVal, const std::string& var, uint16_t val) {
     if (isVal) return val;
     return getVar(p, var);
 }
 
-// TODO: execute the next instruction of p on the given core.
+// true if the instruction reads or writes a variable (needs the symbol table page)
+static bool usesSymbolTable(const Instruction& inst) {
+    switch (inst.op) {
+        case OpCode::PRINT:    return !inst.var1.empty();
+        case OpCode::DECLARE:
+        case OpCode::ADD:
+        case OpCode::SUBTRACT:
+        case OpCode::READ:     return true;
+        case OpCode::WRITE:    return !inst.isVal2;
+        default:               return false;
+    }
+}
+
+// lists the virtual pages the instruction will touch
+static std::vector<int> neededPages(const Process& p, const Instruction& inst) {
+    std::vector<int> pages;
+    if (usesSymbolTable(inst)) pages.push_back(memPageOf(0));   // symbol table segment lives at [0, 64)
+    if ((inst.op == OpCode::READ || inst.op == OpCode::WRITE) && isValidMemAddr(p, inst.addr)) {
+        pages.push_back(memPageOf(inst.addr));
+        pages.push_back(memPageOf(inst.addr + 1));
+    }
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    return pages;
+}
+
+// Called by a CPU worker (mtx held) before execInstruction.
+// Returns true when every page the next instruction needs is in physical memory.
+// Otherwise a page fault occurs: the demand pager brings the pages in (evicting
+// victims to the backing store if there are no free frames), this CPU tick is
+// spent on the fault, and the instruction is restarted on the next tick.
+bool prepareInstruction(Process& p) {
+    if (p.finished || p.done >= p.total) return true;
+    std::vector<int> pages = neededPages(p, p.instructions[p.done]);
+
+    // fewer frames than the instruction needs: pages are faulted in one at a time during execution
+    if (static_cast<int>(pages.size()) > memTotalFrames()) return true;
+
+    // pages we already have are marked recently used so they are not picked as victims
+    for (int pg : pages) memTouch(p, pg);
+
+    bool faulted = false;
+    for (int pg : pages) {
+        if (!memIsResident(p, pg)) {
+            memHandlePageFault(p, pg);
+            faulted = true;
+        }
+    }
+    if (!faulted) {
+        p.faultStreak = 0;
+        return true;
+    }
+    // other cores may keep stealing our frames between ticks; after a few retries run the
+    // instruction now while the pages are guaranteed resident (we still hold the lock)
+    if (++p.faultStreak >= 3) {
+        p.faultStreak = 0;
+        return true;
+    }
+    return false;
+}
+
+// Executes the next instruction of p on the given core.
 // Called by a CPU worker with mtx already locked. PRINT output goes into p.logs
-// as "(timestamp) Core:N "msg"". Must advance p.done.
+// as "(timestamp) Core:N "msg"". Advances p.done.
 void execInstruction(Process& p, int core) {
     if (p.done >= p.total || p.finished) return;
 
@@ -429,7 +500,7 @@ void execInstruction(Process& p, int core) {
                 if (!inst.var1.empty()) {
                     ss << getVar(p, inst.var1);
                 }
-            } else if (!inst.var1.empty() && p.variables.count(inst.var1)) {
+            } else if (!inst.var1.empty() && p.symbolTable.count(inst.var1)) {
                 ss << inst.msg << getVar(p, inst.var1);
             } else {
                 ss << inst.msg << p.name << "!";
@@ -468,8 +539,7 @@ void execInstruction(Process& p, int core) {
                 p.endTime = now();
                 return;
             }
-            auto it = p.rawMem.find(inst.addr);
-            uint16_t val = (it != p.rawMem.end()) ? it->second : 0;
+            uint16_t val = memRead16(p, inst.addr);   // uninitialized memory is zero-filled -> 0
             setVar(p, inst.var1, val);
             break;
         }
@@ -483,7 +553,7 @@ void execInstruction(Process& p, int core) {
                 return;
             }
             uint16_t val = getOperand(p, inst.isVal2, inst.var2, inst.val2);
-            p.rawMem[inst.addr] = val;
+            memWrite16(p, inst.addr, val);
             break;
         }
         case OpCode::FOR_LOOP:

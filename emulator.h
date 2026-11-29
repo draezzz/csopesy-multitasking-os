@@ -42,6 +42,12 @@ struct Config {
     uint32_t maxMemPerProc = 16384;
 };
 
+// one entry of a process's page table (demand paging)
+struct PageEntry {
+    bool valid = false;             // true if the page is currently loaded in a physical frame
+    int frame = -1;                 // physical frame index when valid
+};
+
 // process control block
 struct Process {
     std::string name;
@@ -58,8 +64,9 @@ struct Process {
     std::string violationTime;      // HH:MM:SS when violation occurred
     std::string violationAddr;      // hex address that triggered violation
     std::vector<std::string> logs;                  // print output
-    std::map<std::string, uint16_t> variables;      // process memory
-    std::map<uint32_t, uint16_t> rawMem;            // temporary process memory (wired to memory.cpp in Step 4)
+    std::map<std::string, uint32_t> symbolTable;    // var name -> virtual address inside the 64-byte symbol table segment
+    std::vector<PageEntry> pageTable;               // virtual page -> physical frame (filled lazily by memory.cpp)
+    int faultStreak = 0;                            // consecutive page faults on the current instruction
     std::vector<Instruction> instructions;          // instruction stream to execute
 };
 
@@ -80,6 +87,7 @@ void loadConfig();
 // instructions.cpp
 void generateInstructions(Process& p);
 bool parseInstructions(const std::string& raw, std::vector<Instruction>& outInstructions);
+bool prepareInstruction(Process& p);
 void execInstruction(Process& p, int core);
 
 // report.cpp
