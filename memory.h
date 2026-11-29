@@ -12,3 +12,5 @@ struct MemStats {
     int totalFrames = 0;
     int usedFrames = 0;
 };
+
+void memInit();
