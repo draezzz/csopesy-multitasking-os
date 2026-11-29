@@ -51,6 +51,13 @@ string now() {
     return buf;
 }
 
+string nowTimeOnly() {
+    time_t t = time(nullptr);
+    char buf[16];
+    strftime(buf, sizeof(buf), "%H:%M:%S", localtime(&t));
+    return buf;
+}
+
 int randomInt(int lo, int hi) {
     static thread_local mt19937 rng{random_device{}()};
     return uniform_int_distribution<int>(lo, hi)(rng);
@@ -72,10 +79,47 @@ ProcPtr findProcess(const string& name) {
     return nullptr;
 }
 
-ProcPtr makeProcess(const string& name) {
+// validates that memory size is a power of 2 within [64, 65536] bytes
+bool parseValidMemSize(const string& tok, uint32_t& outMem) {
+    if (tok.empty() || tok[0] == '-') return false;
+    try {
+        size_t idx = 0;
+        unsigned long long val = stoull(tok, &idx, 10);
+        if (idx != tok.size()) return false;
+        if (val < 64 || val > 65536) return false;
+        if ((val & (val - 1)) != 0) return false; // must be a power of 2
+        outMem = static_cast<uint32_t>(val);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// rolls a random power-of-2 memory size between cfg.minMemPerProc and cfg.maxMemPerProc
+uint32_t rollProcessMemory() {
+    uint32_t lo = max<uint32_t>(64, cfg.minMemPerProc);
+    uint32_t hi = min<uint32_t>(65536, max(lo, cfg.maxMemPerProc));
+    vector<uint32_t> choices;
+    for (uint32_t m = 64; m <= 65536; m <<= 1) {
+        if (m >= lo && m <= hi) choices.push_back(m);
+    }
+    if (choices.empty()) return lo;
+    return choices[randomInt(0, static_cast<int>(choices.size() - 1))];
+}
+
+ProcPtr makeProcess(const string& name, uint32_t memSize, const vector<Instruction>* customInsts = nullptr) {
     auto p = make_shared<Process>();
     p->name = name;
-    generateInstructions(*p);
+    p->memSize = memSize;
+
+    if (customInsts != nullptr) {
+        p->instructions = *customInsts;
+        p->total = static_cast<int>(p->instructions.size());
+        p->done = 0;
+    } else {
+        generateInstructions(*p);
+    }
+
     p->startTime = now();
     lock_guard<mutex> lk(mtx);
     p->id = nextId++;
@@ -92,29 +136,57 @@ void workerLoop(int core) {
         ProcPtr p;
         {
             unique_lock<mutex> lk(mtx);
-            cv.wait(lk, [] { return stopAll || !readyQueue.empty(); });
+            while (!stopAll && readyQueue.empty()) {
+                if (cv.wait_for(lk, chrono::milliseconds(TICK_MS)) == cv_status::timeout) {
+                    if (!stopAll && readyQueue.empty()) {
+                        idleTicks++;
+                    }
+                }
+            }
             if (stopAll) return;
             p = readyQueue.front();
             readyQueue.pop();
             p->core = core;
             coreBusy[core] = true;
         }
+
+        int cyclesUsed = 0;
+
         while (!stopAll) {
-            this_thread::sleep_for(chrono::milliseconds(TICK_MS * (cfg.delayPerExec + 1)));
+            for (int d = 0; d < cfg.delayPerExec && !stopAll; ++d) {
+                this_thread::sleep_for(chrono::milliseconds(TICK_MS));
+                lock_guard<mutex> lk(mtx);
+                activeTicks++;
+            }
+            if (stopAll) break;
+
+            this_thread::sleep_for(chrono::milliseconds(TICK_MS));
             lock_guard<mutex> lk(mtx);
+            activeTicks++;
+
             execInstruction(*p, core);
-            if (p->done >= p->total) break;
-            if (p->sleepTicks > 0) break;  // sleep -> relinquish cpu
+            cyclesUsed++;
+
+            if (p->done >= p->total) break; // stop burst if process finished, went to sleep, or hit RR quantum limit
+            if (p->sleepTicks > 0) break; // sleep -> relinquish cpu
+            if (cfg.scheduler == "rr" && cyclesUsed >= cfg.quantumCycles) break;
         }
+
         lock_guard<mutex> lk(mtx);
+        p->core = -1;
+        coreBusy[core] = false;
+
+        if (stopAll) return;
+
         if (p->done >= p->total) {
             p->finished = true;
             p->endTime = now();
         } else if (p->sleepTicks > 0) {
             sleepers.push_back(p);
+        } else {
+            readyQueue.push(p);
+            cv.notify_one();
         }
-        p->core = -1;
-        coreBusy[core] = false;
     }
 }
 
@@ -159,7 +231,7 @@ void generatorLoop() {
                 nextId++;
             }
         } while (findProcess(name));
-        makeProcess(name);
+        makeProcess(name, rollProcessMemory());
     }
 }
 
@@ -186,6 +258,66 @@ string buildReport() {
                 << " / " << p->total << "\n";
     out << "--------------------------------------\n";
     return out.str();
+}
+
+// helper function
+MemStats getCurrentMemStatsLocked() {
+    MemStats stats;
+    stats.totalBytes = cfg.maxOverallMem;
+    stats.frameSize = cfg.memPerFrame;
+    stats.totalFrames = (cfg.memPerFrame > 0) ? static_cast<int>(cfg.maxOverallMem / cfg.memPerFrame) : 0;
+
+    uint64_t used = 0;
+    for (const auto& p : allProcs) {
+        if (!p->finished) used += p->memSize;
+    }
+    stats.usedBytes = min<uint64_t>(used, stats.totalBytes);
+    stats.freeBytes = stats.totalBytes - stats.usedBytes;
+    stats.usedFrames = (cfg.memPerFrame > 0) ? static_cast<int>(stats.usedBytes / cfg.memPerFrame) : 0;
+    return stats;
+}
+
+// new process smi
+void printSystemProcessSmi() {
+    lock_guard<mutex> lk(mtx);
+    int busy = 0;
+    for (bool b : coreBusy) busy += b;
+    int cpuUtil = cfg.numCpu ? (busy * 100 / cfg.numCpu) : 0;
+
+    MemStats ms = getCurrentMemStatsLocked();
+    int memUtil = ms.totalBytes ? static_cast<int>((ms.usedBytes * 100) / ms.totalBytes) : 0;
+
+    cout << "--------------------------------------------\n";
+    cout << "| PROCESS-SMI V01.00 Driver Version: 01.00 |\n";
+    cout << "--------------------------------------------\n";
+    cout << "CPU-Util: " << cpuUtil << "%\n";
+    cout << "Memory Usage: " << ms.usedBytes << "B / " << ms.totalBytes << "B\n";
+    cout << "Memory Util: " << memUtil << "%\n\n";
+    cout << "============================================\n";
+    cout << "Running processes and memory usage:\n";
+    cout << "--------------------------------------------\n";
+    for (const auto& p : allProcs) {
+        if (!p->finished) {
+            cout << left << setw(12) << p->name << " " << p->memSize << "B\n";
+        }
+    }
+    cout << "--------------------------------------------\n";
+}
+
+// vmstat feature, detailed memory, CPU tick, and paging counters
+void printVmstat() {
+    lock_guard<mutex> lk(mtx);
+    MemStats ms = getCurrentMemStatsLocked();
+    uint64_t totalTicks = activeTicks + idleTicks;
+
+    cout << setw(12) << ms.totalBytes << " B total memory\n";
+    cout << setw(12) << ms.usedBytes  << " B used memory\n";
+    cout << setw(12) << ms.freeBytes  << " B free memory\n";
+    cout << setw(12) << idleTicks     << " idle cpu ticks\n";
+    cout << setw(12) << activeTicks   << " active cpu ticks\n";
+    cout << setw(12) << totalTicks    << " total cpu ticks\n";
+    cout << setw(12) << ms.pagedIn    << " pages paged in\n";
+    cout << setw(12) << ms.pagedOut   << " pages paged out\n";
 }
 
 // prints process name, id, print logs, finished or current instruction line, and total lines of code
@@ -256,23 +388,96 @@ void printBanner() {
     cout << "----------------------------------------\n";
 }
 
+// screen -c <process_name> <process_memory_size> "<instructions>"
+void handleScreenCreateCustom(const string& rawLine) {
+    istringstream iss(rawLine);
+    string cmd, flag, name, memStr;
+    if (!(iss >> cmd >> flag >> name >> memStr)) {
+        cout << "invalid command\n";
+        return;
+    }
+
+    uint32_t memSize = 0;
+    if (!parseValidMemSize(memStr, memSize)) {
+        cout << "invalid memory allocation\n";
+        return;
+    }
+
+    string rest;
+    getline(iss, rest);
+    size_t firstNonSpace = rest.find_first_not_of(" \t\r\n");
+    size_t lastNonSpace = rest.find_last_not_of(" \t\r\n");
+    if (firstNonSpace == string::npos) {
+        cout << "invalid command\n";
+        return;
+    }
+    string quoted = rest.substr(firstNonSpace, lastNonSpace - firstNonSpace + 1);
+    if (quoted.size() < 2 || quoted.front() != '"' || quoted.back() != '"') {
+        cout << "invalid command\n";
+        return;
+    }
+
+    string rawInsts = quoted.substr(1, quoted.size() - 2);
+    vector<Instruction> parsedInsts;
+    if (!parseInstructions(rawInsts, parsedInsts)) {
+        cout << "invalid command\n";
+        return;
+    }
+
+    if (findProcess(name)) {
+        cout << "Process " << name << " already exists.\n";
+        return;
+    }
+
+    enterScreen(makeProcess(name, memSize, &parsedInsts));
+    printBanner();
+}
+
 // handles the screen commands
-void handleScreen(const vector<string>& args) {
-    if (args.size() >= 3 && args[1] == "-s") {
+void handleScreen(const vector<string>& args, const string& rawLine) {
+    if (args.size() >= 2 && args[1] == "-s") {
+        if (args.size() != 4) {
+            cout << "invalid memory allocation\n";
+            return;
+        }
+        uint32_t memSize = 0;
+        if (!parseValidMemSize(args[3], memSize)) {
+            cout << "invalid memory allocation\n";
+            return;
+        }
         if (findProcess(args[2])) {
             cout << "Process " << args[2] << " already exists.\n";
             return;
         }
-        enterScreen(makeProcess(args[2]));
+        enterScreen(makeProcess(args[2], memSize));
         printBanner();
-    } else if (args.size() >= 3 && args[1] == "-r") {
+    } else if (args.size() >= 2 && args[1] == "-c") {
+        handleScreenCreateCustom(rawLine);
+    } else if (args.size() == 3 && args[1] == "-r") {
         auto p = findProcess(args[2]);
-        bool done;
+        bool done = false;
+        bool violated = false;
+        string vTime, vAddr;
         {
             lock_guard<mutex> lk(mtx);
-            done = p && p->finished;
+            if (p) {
+                done = p->finished;
+                violated = p->memViolation;
+                vTime = p->violationTime;
+                vAddr = p->violationAddr;
+            }
         }
-        if (!p || done) {
+        if (!p) {
+            cout << "Process " << args[2] << " not found.\n";
+            return;
+        }
+        if (violated) {
+            cout << "Process " << args[2]
+                 << " shut down due to memory access violation error that occurred at "
+                 << vTime << ". " << vAddr << " invalid.\n";
+            return;
+        }
+        if (done) {
             cout << "Process " << args[2] << " not found.\n";
             return;
         }
@@ -281,7 +486,7 @@ void handleScreen(const vector<string>& args) {
     } else if (args.size() == 2 && args[1] == "-ls") {
         cout << buildReport();
     } else {
-        cout << "Usage: screen -s <name> | screen -r <name> | screen -ls\n";
+        cout << "Usage: screen -s <name> <mem> | screen -c <name> <mem> \"<ins>\" | screen -r <name> | screen -ls\n";
     }
 }
 
@@ -311,14 +516,16 @@ int main() {
             cout << "Run 'initialize' first.\n";
             continue;
         }
-        if (cmd == "screen") handleScreen(args);
-        else if (cmd == "scheduler-start") {
+        if (cmd == "screen") handleScreen(args, line);
+        else if (cmd == "scheduler-start" || cmd == "scheduler-test") {
             generating = true;
             cout << "Generating dummy processes...\n";
         } else if (cmd == "scheduler-stop") {
             generating = false;
             cout << "Stopped generating dummy processes.\n";
         } else if (cmd == "report-util") handleReportUtil();
+        else if (cmd == "process-smi") printSystemProcessSmi();
+        else if (cmd == "vmstat") printVmstat();
         else cout << "Unknown command: " << cmd << "\n";
     }
     shutdown();
