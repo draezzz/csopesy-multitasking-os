@@ -406,16 +406,14 @@ void handleScreenCreateCustom(const string& rawLine) {
     rest = rest.substr(firstNonSpace);
 
     uint32_t memSize = 0;
-    if (rest[0] == '"') {
-        if (!parseValidMemSize(to_string(cfg.maxMemPerProc), memSize)) memSize = 64;
-    } else {
-        size_t sp = rest.find_first_of(" \t");
-        if (!parseValidMemSize(rest.substr(0, sp), memSize)) {
-            cout << "invalid memory allocation\n";
-            return;
-        }
-        rest = (sp == string::npos) ? "" : rest.substr(sp);
+    if (rest[0] == '"') { cout << "invalid command\n"; return; }          // size missing
+    size_t sp = rest.find_first_of(" \t");
+    if (sp == string::npos) { cout << "invalid command\n"; return; }      // no instructions
+    if (!parseValidMemSize(rest.substr(0, sp), memSize)) {
+        cout << "invalid memory allocation\n";
+        return;
     }
+    rest = rest.substr(sp);
 
     size_t first = rest.find_first_not_of(" \t\r\n");
     size_t last = rest.find_last_not_of(" \t\r\n");
