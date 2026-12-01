@@ -151,14 +151,18 @@ void workerLoop(int core) {
         }
 
         int cyclesUsed = 0;
+        int delayedForInst = -1;
 
         while (!stopAll) {
-            for (int d = 0; d < cfg.delayPerExec && !stopAll; ++d) {
-                this_thread::sleep_for(chrono::milliseconds(TICK_MS));
-                lock_guard<mutex> lk(mtx);
-                activeTicks++;
+            if (delayedForInst != p->done) {
+                for (int d = 0; d < cfg.delayPerExec && !stopAll; ++d) {
+                    this_thread::sleep_for(chrono::milliseconds(TICK_MS));
+                    lock_guard<mutex> lk(mtx);
+                    activeTicks++;
+                }
+                if (stopAll) break;
+                delayedForInst = p->done;
             }
-            if (stopAll) break;
 
             this_thread::sleep_for(chrono::milliseconds(TICK_MS));
             lock_guard<mutex> lk(mtx);
@@ -297,6 +301,7 @@ void printSystemProcessSmi() {
         }
     }
     cout << "--------------------------------------------\n";
+    cout << right;
 }
 
 // vmstat feature, detailed memory, CPU tick, and paging counters
@@ -334,7 +339,10 @@ void processSmi(const ProcPtr& p) {
     cout << "Logs:\n";
     for (auto& l : p->logs) cout << l << "\n";
     cout << "\n";
-    if (p->finished) {
+    if (p->memViolation) {
+        cout << "Process shut down due to memory access violation error that occurred at "
+             << p->violationTime << ". " << p->violationAddr << " invalid.\n";
+    } else if (p->finished) {
         cout << "Finished!\n";
     } else {
         cout << "Current instruction line: " << p->done << "\n";
