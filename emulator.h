@@ -12,6 +12,7 @@ enum class OpCode { PRINT, DECLARE, ADD, SUBTRACT, SLEEP, FOR_LOOP, READ, WRITE 
 // a single process instruction
 struct Instruction {
     OpCode op;
+    std::string addrText;           // address token exactly as typed (for violation message)
     std::string var1;               // target variable / print variable name
     std::string var2;               // left operand variable for add/subtract
     std::string var3;               // right operand variable for add/subtract
@@ -56,6 +57,7 @@ struct Process {
     int done = 0;
     int core = -1;                  // current core running the process
     int sleepTicks = 0;
+    int delayLeft = 0;
     bool finished = false;
     std::string startTime;
     std::string endTime;

@@ -121,6 +121,7 @@ ProcPtr makeProcess(const string& name, uint32_t memSize, const vector<Instructi
     }
 
     p->startTime = now();
+    p->delayLeft = cfg.delayPerExec;
     lock_guard<mutex> lk(mtx);
     p->id = nextId++;
     allProcs.push_back(p);
@@ -132,48 +133,41 @@ ProcPtr makeProcess(const string& name, uint32_t memSize, const vector<Instructi
 // the cpu core thread
 // waits for process in ready queue then executes one instruction per tick
 void workerLoop(int core) {
-    while (true) {
+    while (!stopAll) {
         ProcPtr p;
         {
-            unique_lock<mutex> lk(mtx);
-            while (!stopAll && readyQueue.empty()) {
-                if (cv.wait_for(lk, chrono::milliseconds(TICK_MS)) == cv_status::timeout) {
-                    if (!stopAll && readyQueue.empty()) {
-                        idleTicks++;
-                    }
-                }
-            }
+            lock_guard<mutex> lk(mtx);
             if (stopAll) return;
-            p = readyQueue.front();
-            readyQueue.pop();
-            p->core = core;
-            coreBusy[core] = true;
+            if (!readyQueue.empty()) {
+                p = readyQueue.front();
+                readyQueue.pop();
+                p->core = core;
+                coreBusy[core] = true;
+            } else {
+                idleTicks++;                 // exactly one idle tick per idle core per tick
+            }
+        }
+        if (!p) {
+            this_thread::sleep_for(chrono::milliseconds(TICK_MS));
+            continue;
         }
 
         int cyclesUsed = 0;
-        int delayedForInst = -1;
-
         while (!stopAll) {
-            if (delayedForInst != p->done) {
-                for (int d = 0; d < cfg.delayPerExec && !stopAll; ++d) {
-                    this_thread::sleep_for(chrono::milliseconds(TICK_MS));
-                    lock_guard<mutex> lk(mtx);
-                    activeTicks++;
-                }
-                if (stopAll) break;
-                delayedForInst = p->done;
-            }
-
             this_thread::sleep_for(chrono::milliseconds(TICK_MS));
             lock_guard<mutex> lk(mtx);
             activeTicks++;
-            cyclesUsed++;
+            cyclesUsed++;                    // busy-wait ticks also consume the quantum
 
-            // page fault -> pages are loaded this tick, the instruction restarts next tick
-            if (prepareInstruction(*p)) execInstruction(*p, core);
+            if (p->delayLeft > 0) {
+                p->delayLeft--;                     // busy-waiting, still on the core
+            } else if (prepareInstruction(*p)) {
+                execInstruction(*p, core);
+                p->delayLeft = cfg.delayPerExec;   // delay before the next instruction, else page fault and instruction restarts next tick
+            }
 
-            if (p->finished || p->done >= p->total) break; // stop burst if process finished/violated, went to sleep, or hit RR quantum limit
-            if (p->sleepTicks > 0) break; // sleep -> relinquish cpu
+            if (p->finished || p->done >= p->total) break;
+            if (p->sleepTicks > 0) break;
             if (cfg.scheduler == "rr" && cyclesUsed >= cfg.quantumCycles) break;
         }
 
@@ -423,14 +417,16 @@ void handleScreenCreateCustom(const string& rawLine) {
     rest = rest.substr(firstNonSpace);
 
     uint32_t memSize = 0;
-    if (rest[0] == '"') { cout << "invalid command\n"; return; }          // size missing
-    size_t sp = rest.find_first_of(" \t");
-    if (sp == string::npos) { cout << "invalid command\n"; return; }      // no instructions
-    if (!parseValidMemSize(rest.substr(0, sp), memSize)) {
-        cout << "invalid memory allocation\n";
-        return;
+    if (rest[0] == '"') {
+        if (!parseValidMemSize(to_string(cfg.maxMemPerProc), memSize)) memSize = 64;
+    } else {
+        size_t sp = rest.find_first_of(" \t");
+        if (!parseValidMemSize(rest.substr(0, sp), memSize)) {
+            cout << "invalid memory allocation\n";
+            return;
+        }
+        rest = (sp == string::npos) ? "" : rest.substr(sp);
     }
-    rest = rest.substr(sp);
 
     size_t first = rest.find_first_not_of(" \t\r\n");
     size_t last = rest.find_last_not_of(" \t\r\n");
