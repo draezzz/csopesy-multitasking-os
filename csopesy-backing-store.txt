@@ -1,0 +1,4 @@
+CSOPESY BACKING STORE
+page size: 64 bytes | pages stored: 0
+format: <pid> <process> page <page#> : <page bytes in hex>
+------------------------------------------------------------

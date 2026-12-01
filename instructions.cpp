@@ -6,6 +6,7 @@
 #include "memory.h"
 #include <cctype>
 #include <iomanip>
+#include <stdexcept>
 
 // max for loop nesting depth
 static const int MAX_FOR_DEPTH = 3;
@@ -81,12 +82,15 @@ static bool parseUint16Clamped(const std::string& tok, uint16_t& out) {
 }
 
 static bool parseHexAddr(const std::string& tok, uint32_t& out) {
-    if (tok.empty()) return false;
+    if (tok.empty() || tok[0] == '-' || tok[0] == '+') return false;
     try {
         size_t idx = 0;
-        unsigned long val = std::stoul(tok, &idx, 16);
+        unsigned long long val = std::stoull(tok, &idx, 16);
         if (idx != tok.size()) return false;
-        out = static_cast<uint32_t>(val);
+        out = val > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(val);
+        return true;
+    } catch (const std::out_of_range&) {
+        out = UINT32_MAX;   // if too large, then invalid address (access violation)
         return true;
     } catch (...) {
         return false;
@@ -390,6 +394,7 @@ static bool parseSingleInstruction(const std::string& stmt, Instruction& inst) {
         if (toks.size() != 2) return false;
         uint16_t ticks = 0;
         if (!parseUint16Clamped(toks[1], ticks)) return false;
+        if (ticks > 255) ticks = 255;   // sleep is uint8
         inst.op = OpCode::SLEEP;
         inst.val1 = ticks;
         return true;
