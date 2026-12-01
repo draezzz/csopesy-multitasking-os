@@ -333,6 +333,9 @@ static bool parseSingleInstruction(const std::string& stmt, Instruction& inst) {
         return true;
     }
 
+    // for handling commands following the format: COMMAND(var1, var2)
+    for (char& c : s) if (c == '(' || c == ')' || c == ',') c = ' ';
+
     std::istringstream iss(s);
     std::vector<std::string> toks;
     std::string tok;
