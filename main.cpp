@@ -253,11 +253,20 @@ string buildReport() {
         if (!p->finished && p->core >= 0)
             out << left << setw(10) << p->name << " (" << p->startTime << ")  Core: " << p->core
                 << "  " << p->done << " / " << p->total << "\n";
+    // displays sleeping processes as well
+    for (auto& p : allProcs)
+        if (!p->finished && p->core < 0)
+            out << left << setw(10) << p->name << " (" << p->startTime << ")  "
+                << (p->sleepTicks > 0 ? "Sleeping" : "Ready") << "  "
+                << p->done << " / " << p->total << "\n";
     out << "\nFinished processes:\n";
     for (auto& p : allProcs)
-        if (p->finished)
+        if (p->finished) {
             out << left << setw(10) << p->name << " (" << p->endTime << ")  Finished  " << p->done
-                << " / " << p->total << "\n";
+                << " / " << p->total;
+            if (p->memViolation) out << "  [memory access violation at " << p->violationAddr << "]";
+            out << "\n";
+        }
     out << "--------------------------------------\n";
     return out.str();
 }
